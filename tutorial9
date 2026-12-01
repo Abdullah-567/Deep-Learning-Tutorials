@@ -1,0 +1,622 @@
+{
+  "cells": [
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "view-in-github",
+        "colab_type": "text"
+      },
+      "source": [
+        "<a href=\"https://colab.research.google.com/github/Abdullah-567/Deep-Learning-Tutorials/blob/main/tutorial9\" target=\"_parent\"><img src=\"https://colab.research.google.com/assets/colab-badge.svg\" alt=\"Open In Colab\"/></a>"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "dc5e3e96",
+      "metadata": {
+        "id": "dc5e3e96"
+      },
+      "source": [
+        "# Tutorial 9 - one pre-trained YOLO and one pre-trained SSD, fine-tuned on my vehicle dataset\n",
+        "* **YOLO:** YOLOv8n (COCO-pretrained, `ultralytics`)\n",
+        "* **SSD:** SSDLite320 MobileNetV3-Large (COCO-pretrained, `torchvision`) with a new 3-class head\n",
+        "* Data: my 150 Roboflow-labelled images (bus / car / truck), export `vehicle-detection.v1i.coco.zip` (105 train / 30 valid / 15 test)\n",
+        "\n",
+        "Upload `vehicle-detection.v1i.coco.zip` to Colab and set **Runtime > Change runtime type > GPU**, then run all cells."
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "126b4d6d",
+      "metadata": {
+        "id": "126b4d6d"
+      },
+      "outputs": [],
+      "source": [
+        "!pip install -q ultralytics"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "e49c6315",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "e49c6315",
+        "outputId": "f5da70eb-0a79-40a5-dacc-f0c9333ac4fe"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "torch 2.14.1+cu130 | device: cuda\n"
+          ]
+        }
+      ],
+      "source": [
+        "import os, json, zipfile, random, shutil, time\n",
+        "import numpy as np, cv2, matplotlib.pyplot as plt\n",
+        "import torch, torchvision\n",
+        "from torch import nn\n",
+        "\n",
+        "SEED = 42\n",
+        "random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)\n",
+        "DEVICE = \"cuda\" if torch.cuda.is_available() else \"cpu\"\n",
+        "print(\"torch\", torch.__version__, \"| device:\", DEVICE)"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "9aa66b58",
+      "metadata": {
+        "id": "9aa66b58"
+      },
+      "source": [
+        "## Load my dataset and convert it to YOLO format\n",
+        "Class ids: bus = 0, car = 1, truck = 2 in the YOLO files (Roboflow's placeholder class `vehicle-detection` is ignored)."
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "74ae0ab8",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "74ae0ab8",
+        "outputId": "c1a43443-baa2-4da0-de07-84854fbf4625"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Using dataset zip: vehicle-detection.v1i.coco.zip\n",
+            "train 105 images, 139 boxes\n",
+            "valid 30 images, 36 boxes\n",
+            "test 15 images, 23 boxes\n"
+          ]
+        },
+        {
+          "output_type": "execute_result",
+          "data": {
+            "text/plain": [
+              "117"
+            ]
+          },
+          "metadata": {},
+          "execution_count": 8
+        }
+      ],
+      "source": [
+        "ZIP_PATH = \"vehicle-detection.v1i.coco.zip\"\n",
+        "import glob\n",
+        "if not os.path.exists(ZIP_PATH):                       # find the zip even if Colab renamed it, e.g. \"... (1).zip\"\n",
+        "    found = glob.glob(\"*coco*.zip\") + glob.glob(\"*vehicle*.zip\")\n",
+        "    if found:\n",
+        "        ZIP_PATH = found[0]\n",
+        "    else:                                              # not uploaded yet -> ask for it\n",
+        "        from google.colab import files\n",
+        "        print(\"Choose vehicle-detection.v1i.coco.zip from your computer:\")\n",
+        "        ZIP_PATH = list(files.upload())[0]\n",
+        "print(\"Using dataset zip:\", ZIP_PATH)\n",
+        "DATA_DIR = \"vehicle_data\"; YOLO_DIR = \"yolo_data\"\n",
+        "if not os.path.isdir(DATA_DIR):\n",
+        "    with zipfile.ZipFile(ZIP_PATH) as z: z.extractall(DATA_DIR)\n",
+        "\n",
+        "NAMES = [\"bus\", \"car\", \"truck\"]\n",
+        "splits = {}                          # split -> list of (image_path, boxes_norm_xyxy [n,4], labels 0..2 [n])\n",
+        "for split in (\"train\", \"valid\", \"test\"):\n",
+        "    d = json.load(open(f\"{DATA_DIR}/{split}/_annotations.coco.json\"))\n",
+        "    cats = {c[\"id\"]: c[\"name\"].lower() for c in d[\"categories\"]}\n",
+        "    ann = {}\n",
+        "    for a in d[\"annotations\"]:\n",
+        "        if cats[a[\"category_id\"]] not in NAMES: continue\n",
+        "        ann.setdefault(a[\"image_id\"], []).append((a[\"bbox\"], NAMES.index(cats[a[\"category_id\"]])))\n",
+        "    os.makedirs(f\"{YOLO_DIR}/{split}/images\", exist_ok=True); os.makedirs(f\"{YOLO_DIR}/{split}/labels\", exist_ok=True)\n",
+        "    items = []\n",
+        "    for im in d[\"images\"]:\n",
+        "        src = f\"{DATA_DIR}/{split}/{im['file_name']}\"; stem = os.path.splitext(im[\"file_name\"])[0]\n",
+        "        shutil.copy(src, f\"{YOLO_DIR}/{split}/images/{im['file_name']}\")\n",
+        "        W, H = im[\"width\"], im[\"height\"]; boxes, labels, lines = [], [], []\n",
+        "        for (x, y, w, h), c in ann.get(im[\"id\"], []):\n",
+        "            boxes.append([x / W, y / H, (x + w) / W, (y + h) / H]); labels.append(c)\n",
+        "            lines.append(f\"{c} {(x + w / 2) / W:.6f} {(y + h / 2) / H:.6f} {w / W:.6f} {h / H:.6f}\")\n",
+        "        open(f\"{YOLO_DIR}/{split}/labels/{stem}.txt\", \"w\").write(\"\\n\".join(lines))\n",
+        "        items.append((f\"{YOLO_DIR}/{split}/images/{im['file_name']}\", np.array(boxes, \"float32\").reshape(-1, 4).clip(0, 1), np.array(labels, int)))\n",
+        "    splits[split] = items\n",
+        "    print(split, len(items), \"images,\", sum(len(i[2]) for i in items), \"boxes\")\n",
+        "\n",
+        "open(f\"{YOLO_DIR}/data.yaml\", \"w\").write(\n",
+        "    f\"path: {os.path.abspath(YOLO_DIR)}\\ntrain: train/images\\nval: valid/images\\ntest: test/images\\nnames:\\n\"\n",
+        "    + \"\".join(f\"  {i}: {n}\\n\" for i, n in enumerate(NAMES)))"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "b2d825f5",
+      "metadata": {
+        "id": "b2d825f5"
+      },
+      "source": [
+        "## Metrics (same as Tutorial 8: IoU, precision/recall, VOC AP@0.5)\n",
+        "Boxes are normalised `(ymin, xmin, ymax, xmax)` inside these functions."
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "8e38cafd",
+      "metadata": {
+        "id": "8e38cafd"
+      },
+      "outputs": [],
+      "source": [
+        "def calculate_iou(box1, box2):\n",
+        "    ymin1, xmin1, ymax1, xmax1 = box1; ymin2, xmin2, ymax2, xmax2 = box2\n",
+        "    inter = max(0, min(xmax1, xmax2) - max(xmin1, xmin2)) * max(0, min(ymax1, ymax2) - max(ymin1, ymin2))\n",
+        "    union = (xmax1 - xmin1) * (ymax1 - ymin1) + (xmax2 - xmin2) * (ymax2 - ymin2) - inter\n",
+        "    return inter / union if union != 0 else 0\n",
+        "\n",
+        "def calculate_precision_recall(pred_boxes, pred_scores, pred_labels, gt_boxes, gt_labels, iou_threshold=0.5):\n",
+        "    tp, fp, matched = 0, 0, set()\n",
+        "    for i, pb in enumerate(pred_boxes):\n",
+        "        if pred_scores[i] < iou_threshold: continue\n",
+        "        best, bj = 0, -1\n",
+        "        for j, gb in enumerate(gt_boxes):\n",
+        "            if pred_labels[i] == gt_labels[j] and j not in matched:\n",
+        "                o = calculate_iou(pb, gb)\n",
+        "                if o > best: best, bj = o, j\n",
+        "        if best >= iou_threshold: tp += 1; matched.add(bj)\n",
+        "        else: fp += 1\n",
+        "    fn = len(gt_boxes) - len(matched)\n",
+        "    return (tp / (tp + fp) if tp + fp else 0), (tp / (tp + fn) if tp + fn else 0)\n",
+        "\n",
+        "def voc_ap_per_class(preds, gts, iou_thr=0.5):\n",
+        "    aps = []\n",
+        "    for c in range(len(NAMES)):\n",
+        "        dets = sorted([(i, s, b) for i, p in enumerate(preds) for b, s, l in zip(p['boxes'], p['scores'], p['labels']) if l == c], key=lambda t: -t[1])\n",
+        "        gt_c = {i: [b for b, l in zip(g['boxes'], g['labels']) if l == c] for i, g in enumerate(gts)}\n",
+        "        npos = sum(len(v) for v in gt_c.values()); used = {i: [False] * len(v) for i, v in gt_c.items()}\n",
+        "        tp, fp = [], []\n",
+        "        for i, s, b in dets:\n",
+        "            best, bj = 0, -1\n",
+        "            for j, g in enumerate(gt_c[i]):\n",
+        "                o = calculate_iou(b, g)\n",
+        "                if o > best: best, bj = o, j\n",
+        "            if best >= iou_thr and not used[i][bj]: tp.append(1); fp.append(0); used[i][bj] = True\n",
+        "            else: tp.append(0); fp.append(1)\n",
+        "        tp, fp = np.cumsum(tp), np.cumsum(fp)\n",
+        "        rec = tp / max(npos, 1); prec = tp / np.maximum(tp + fp, 1e-9)\n",
+        "        mrec = np.concatenate([[0], rec, [1]]); mpre = np.concatenate([[0], prec, [0]])\n",
+        "        for k in range(len(mpre) - 2, -1, -1): mpre[k] = max(mpre[k], mpre[k + 1])\n",
+        "        idx = np.where(mrec[1:] != mrec[:-1])[0]\n",
+        "        aps.append(float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1])) if npos else 0.0)\n",
+        "    return aps\n",
+        "\n",
+        "def to_yx(b): return [float(b[1]), float(b[0]), float(b[3]), float(b[2])]\n",
+        "\n",
+        "def compute_metrics(dets, items):\n",
+        "    \"\"\"dets: per image (boxes[n,4] normalised x1y1x2y2, scores[n], labels[n] 0..2)\"\"\"\n",
+        "    preds = [{'boxes': [to_yx(b) for b in d[0]], 'scores': list(d[1]), 'labels': list(d[2])} for d in dets]\n",
+        "    gts = [{'boxes': [to_yx(b) for b in it[1]], 'labels': list(it[2])} for it in items]\n",
+        "    aps = voc_ap_per_class(preds, gts)\n",
+        "    pr = [calculate_precision_recall(p['boxes'], p['scores'], p['labels'], g['boxes'], g['labels']) for p, g in zip(preds, gts)]\n",
+        "    return dict(voc_APs=aps, voc_mAP=float(np.mean(aps)), precision=float(np.mean([p for p, _ in pr])), recall=float(np.mean([r for _, r in pr])))\n",
+        "\n",
+        "def show_predictions(title, items, dets, n=8, thr=0.5):\n",
+        "    idx = list(range(0, len(items), max(1, len(items) // n)))[:n]\n",
+        "    fig, axs = plt.subplots(2, 4, figsize=(15, 8))\n",
+        "    for ax, i in zip(axs.ravel(), idx):\n",
+        "        img = cv2.cvtColor(cv2.imread(items[i][0]), cv2.COLOR_BGR2RGB); H, W = img.shape[:2]\n",
+        "        ax.imshow(img); ax.axis(\"off\")\n",
+        "        for x1, y1, x2, y2 in items[i][1]:\n",
+        "            ax.add_patch(plt.Rectangle((x1 * W, y1 * H), (x2 - x1) * W, (y2 - y1) * H, fill=False, color=\"lime\", lw=2))\n",
+        "        for (x1, y1, x2, y2), s, l in zip(*dets[i]):\n",
+        "            if s < thr: continue\n",
+        "            ax.add_patch(plt.Rectangle((x1 * W, y1 * H), (x2 - x1) * W, (y2 - y1) * H, fill=False, color=\"red\", lw=2, ls=\"--\"))\n",
+        "            ax.text(x1 * W, min(y2 * H + 12, H - 2), f\"{NAMES[int(l)]} {s:.2f}\", color=\"white\", fontsize=8, backgroundcolor=\"red\")\n",
+        "    plt.suptitle(f\"{title}  (green = my labels, red = prediction, score >= {thr})\"); plt.tight_layout(); plt.show()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "8f8f1e40",
+      "metadata": {
+        "id": "8f8f1e40"
+      },
+      "source": [
+        "# Part 1 - Pre-trained YOLO (YOLOv8n) fine-tuned on my data"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "6544640a",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/",
+          "height": 1000
+        },
+        "id": "6544640a",
+        "outputId": "e102cda6-b958-46a0-8c4c-e06b3d8d0c99"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Ultralytics 8.4.215 🚀 Python-3.13.16 torch-2.14.1+cu130 CUDA:0 (Tesla T4, 14913MiB)\n",
+            "\u001b[34m\u001b[1mengine/trainer: \u001b[0magnostic_nms=False, amp=True, angle=1.0, augment=False, auto_augment=randaugment, batch=16, bgr=0.0, box=7.5, cache=False, cfg=None, channels_last=None, classes=None, close_mosaic=10, cls=0.5, cls_pw=0.0, cls_remap=True, compile=False, conf=None, copy_paste=0.0, copy_paste_mode=flip, cos_lr=False, cutmix=0.0, data=yolo_data/data.yaml, degrees=0.0, deterministic=True, device=, dfl=1.5, dgrad=0.5, dis=6.0, distill_model=None, dlam=1.0, dlog=1.0, dnn=False, dropout=0.0, dynamic=False, embed=None, epochs=50, erasing=0.4, exist_ok=True, fliplr=0.5, flipud=0.0, format=torchscript, fraction=1.0, freeze=None, hsv_h=0.015, hsv_s=0.7, hsv_v=0.4, imgsz=416, iou=None, kobj=1.0, line_width=None, lr0=0.01, lrf=0.01, mask_ratio=4, max_det=300, mixup=0.0, mode=train, model=yolov8n.pt, momentum=0.937, mosaic=1.0, multi_scale=0.0, name=yolov8n_vehicle, nbs=64, nms=None, opset=None, optimize=False, optimizer=auto, overlap_mask=True, patience=20, perspective=0.0, plots=True, pose=12.0, pretrained=True, profile=False, project=runs, quantize=None, rect=False, resume=False, retina_masks=False, rle=1.0, save=True, save_conf=False, save_crop=False, save_dir=/content/runs/detect/runs/yolov8n_vehicle, save_frames=False, save_json=False, save_period=-1, save_txt=False, scale=0.5, seed=42, shear=0.0, show=False, show_boxes=True, show_conf=True, show_labels=True, simplify=True, single_cls=False, source=None, split=val, stream_buffer=False, task=detect, tile=False, time=None, tracker=tracktrack.yaml, translate=0.1, val=True, verbose=False, vid_stride=1, visualize=False, warmup_bias_lr=0.1, warmup_epochs=3.0, warmup_momentum=0.8, weight_decay=0.0005, workers=8, workspace=None\n",
+            "Overriding model.yaml nc=80 with nc=3\n",
+            "\n",
+            "                   from  n    params  module                                       arguments                     \n",
+            "  0                  -1  1       464  ultralytics.nn.modules.conv.Conv             [3, 16, 3, 2]                 \n",
+            "  1                  -1  1      4672  ultralytics.nn.modules.conv.Conv             [16, 32, 3, 2]                \n",
+            "  2                  -1  1      7360  ultralytics.nn.modules.block.C2f             [32, 32, 1, True]             \n",
+            "  3                  -1  1     18560  ultralytics.nn.modules.conv.Conv             [32, 64, 3, 2]                \n",
+            "  4                  -1  2     49664  ultralytics.nn.modules.block.C2f             [64, 64, 2, True]             \n",
+            "  5                  -1  1     73984  ultralytics.nn.modules.conv.Conv             [64, 128, 3, 2]               \n",
+            "  6                  -1  2    197632  ultralytics.nn.modules.block.C2f             [128, 128, 2, True]           \n",
+            "  7                  -1  1    295424  ultralytics.nn.modules.conv.Conv             [128, 256, 3, 2]              \n",
+            "  8                  -1  1    460288  ultralytics.nn.modules.block.C2f             [256, 256, 1, True]           \n",
+            "  9                  -1  1    164608  ultralytics.nn.modules.block.SPPF            [256, 256, 5]                 \n",
+            " 10                  -1  1         0  torch.nn.modules.upsampling.Upsample         [None, 2, 'nearest']          \n",
+            " 11             [-1, 6]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           \n",
+            " 12                  -1  1    148224  ultralytics.nn.modules.block.C2f             [384, 128, 1]                 \n",
+            " 13                  -1  1         0  torch.nn.modules.upsampling.Upsample         [None, 2, 'nearest']          \n",
+            " 14             [-1, 4]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           \n",
+            " 15                  -1  1     37248  ultralytics.nn.modules.block.C2f             [192, 64, 1]                  \n",
+            " 16                  -1  1     36992  ultralytics.nn.modules.conv.Conv             [64, 64, 3, 2]                \n",
+            " 17            [-1, 12]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           \n",
+            " 18                  -1  1    123648  ultralytics.nn.modules.block.C2f             [192, 128, 1]                 \n",
+            " 19                  -1  1    147712  ultralytics.nn.modules.conv.Conv             [128, 128, 3, 2]              \n",
+            " 20             [-1, 9]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           \n",
+            " 21                  -1  1    493056  ultralytics.nn.modules.block.C2f             [384, 256, 1]                 \n",
+            " 22        [15, 18, 21]  1    751897  ultralytics.nn.modules.head.Detect           [3, 16, None, [64, 128, 256]] \n",
+            "Model summary: 129 layers, 3,011,433 parameters, 3,011,417 gradients, 8.2 GFLOPs\n",
+            "\n",
+            "Remapped 3/3 cls head rows from pretrained weights by class name\n",
+            "Transferred 355/355 items from pretrained weights\n",
+            "Freezing layer 'model.22.dfl.conv.weight'\n",
+            "\u001b[34m\u001b[1mAMP: \u001b[0mrunning Automatic Mixed Precision (AMP) checks...\n",
+            "\u001b[34m\u001b[1mAMP: \u001b[0mchecks passed ✅\n",
+            "\u001b[34m\u001b[1mtrain: \u001b[0mFast image access ✅ (ping: 0.0±0.0 ms, read: 462.8±202.6 MB/s, size: 9.9 KB)\n",
+            "\u001b[K\u001b[34m\u001b[1mtrain: \u001b[0mScanning /content/yolo_data/train/labels... 105 images, 0 backgrounds, 0 corrupt: 100% ━━━━━━━━━━━━ 105/105 2.1Kit/s 0.0s\n",
+            "\u001b[34m\u001b[1mtrain: \u001b[0mNew cache created: /content/yolo_data/train/labels.cache\n",
+            "\u001b[34m\u001b[1malbumentations: \u001b[0mBlur(p=0.01, blur_limit=(3, 7)), MedianBlur(p=0.01, blur_limit=(3, 7)), ToGray(p=0.01, method='weighted_average', num_output_channels=3), CLAHE(p=0.01, clip_limit=(1.0, 4.0), tile_grid_size=(8, 8))\n",
+            "\u001b[34m\u001b[1mval: \u001b[0mFast image access ✅ (ping: 0.0±0.0 ms, read: 206.0±112.3 MB/s, size: 10.2 KB)\n",
+            "\u001b[K\u001b[34m\u001b[1mval: \u001b[0mScanning /content/yolo_data/valid/labels... 30 images, 0 backgrounds, 0 corrupt: 100% ━━━━━━━━━━━━ 30/30 1.9Kit/s 0.0s\n",
+            "\u001b[34m\u001b[1mval: \u001b[0mNew cache created: /content/yolo_data/valid/labels.cache\n",
+            "\u001b[34m\u001b[1moptimizer:\u001b[0m 'optimizer=auto' found, ignoring 'lr0=0.01' and determining best 'optimizer' and 'lr0' automatically... \n",
+            "\u001b[34m\u001b[1moptimizer:\u001b[0m AdamW(lr=0.001429, momentum=0.9) with parameter groups 57 weight(decay=0.0), 64 weight(decay=0.0005), 63 bias(decay=0.0)\n",
+            "Plotting labels to /content/runs/detect/runs/yolov8n_vehicle/labels.jpg... \n",
+            "Using 105 train, 30 val images for fraction=1.0 at imgsz=416\n",
+            "Using 2 dataloader workers\n",
+            "Logging results to \u001b[1m/content/runs/detect/runs/yolov8n_vehicle\u001b[0m\n",
+            "Starting training for 50 epochs...\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       1/50     0.951G     0.9799      3.707      1.247         38        416: 100% ━━━━━━━━━━━━ 7/7 2.8it/s 2.5s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 4.8it/s 0.2s\n",
+            "                   all         30         36      0.745      0.832      0.866      0.709\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       2/50      1.18G      1.166      2.033      1.343         32        416: 100% ━━━━━━━━━━━━ 7/7 5.1it/s 1.4s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 3.3it/s 0.3s\n",
+            "                   all         30         36       0.48      0.604      0.537       0.39\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       3/50      1.18G      1.176      1.847      1.355         24        416: 100% ━━━━━━━━━━━━ 7/7 4.4it/s 1.6s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 2.6it/s 0.4s\n",
+            "                   all         30         36      0.149      0.567      0.136     0.0677\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       4/50      1.18G      1.182      1.745      1.334         21        416: 100% ━━━━━━━━━━━━ 7/7 3.0it/s 2.4s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 2.0it/s 0.5s\n",
+            "                   all         30         36      0.229      0.266     0.0866      0.052\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       5/50      1.18G      1.153       1.67      1.326         23        416: 100% ━━━━━━━━━━━━ 7/7 4.6it/s 1.5s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 3.5it/s 0.3s\n",
+            "                   all         30         36      0.106      0.597      0.151     0.0794\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       6/50      1.18G       1.15      1.577      1.331         29        416: 100% ━━━━━━━━━━━━ 7/7 5.5it/s 1.3s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 2.4it/s 0.4s\n",
+            "                   all         30         36     0.0671      0.506      0.102     0.0402\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       7/50      1.18G      1.156      1.486      1.321         39        416: 100% ━━━━━━━━━━━━ 7/7 4.3it/s 1.6s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 5.5it/s 0.2s\n",
+            "                   all         30         36      0.165      0.422      0.202      0.103\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       8/50      1.18G      1.167      1.484      1.332         35        416: 100% ━━━━━━━━━━━━ 7/7 9.6it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.4it/s 0.2s\n",
+            "                   all         30         36      0.413      0.111      0.137     0.0768\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K       9/50      1.18G      1.057      1.457       1.28         25        416: 100% ━━━━━━━━━━━━ 7/7 6.0it/s 1.2s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 5.2it/s 0.2s\n",
+            "                   all         30         36      0.592      0.186      0.213       0.12\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      10/50      1.18G      1.027      1.429      1.268         17        416: 100% ━━━━━━━━━━━━ 7/7 6.4it/s 1.1s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 4.2it/s 0.2s\n",
+            "                   all         30         36      0.547      0.392      0.302      0.168\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      11/50      1.18G      1.021      1.386       1.24         29        416: 100% ━━━━━━━━━━━━ 7/7 6.2it/s 1.1s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.0it/s 0.2s\n",
+            "                   all         30         36      0.509       0.32       0.37      0.184\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      12/50      1.18G      1.011      1.363      1.214         32        416: 100% ━━━━━━━━━━━━ 7/7 9.7it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.6it/s 0.2s\n",
+            "                   all         30         36      0.348      0.385      0.337      0.155\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      13/50      1.18G     0.9898      1.316       1.23         26        416: 100% ━━━━━━━━━━━━ 7/7 9.8it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.3it/s 0.2s\n",
+            "                   all         30         36      0.317      0.372      0.312       0.17\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      14/50      1.18G      1.022      1.254      1.244         35        416: 100% ━━━━━━━━━━━━ 7/7 10.3it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.1it/s 0.2s\n",
+            "                   all         30         36      0.219      0.467      0.301      0.177\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      15/50      1.18G     0.9349      1.192       1.18         24        416: 100% ━━━━━━━━━━━━ 7/7 10.3it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 4.9it/s 0.2s\n",
+            "                   all         30         36       0.29      0.541      0.328      0.201\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      16/50      1.18G     0.9494       1.15      1.204         22        416: 100% ━━━━━━━━━━━━ 7/7 9.4it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.5it/s 0.2s\n",
+            "                   all         30         36      0.572      0.433      0.498      0.346\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      17/50      1.18G     0.9047      1.153      1.178         22        416: 100% ━━━━━━━━━━━━ 7/7 9.6it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.5it/s 0.2s\n",
+            "                   all         30         36      0.545      0.489      0.502      0.365\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      18/50      1.18G      0.924      1.113      1.192         31        416: 100% ━━━━━━━━━━━━ 7/7 9.0it/s 0.8s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 5.1it/s 0.2s\n",
+            "                   all         30         36       0.63      0.436      0.529      0.369\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      19/50      1.18G     0.8632      1.069      1.137         25        416: 100% ━━━━━━━━━━━━ 7/7 6.5it/s 1.1s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 4.3it/s 0.2s\n",
+            "                   all         30         36      0.467      0.629      0.545      0.374\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      20/50      1.18G     0.8909      1.067      1.182         26        416: 100% ━━━━━━━━━━━━ 7/7 6.3it/s 1.1s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 4.7it/s 0.2s\n",
+            "                   all         30         36      0.606       0.62       0.66      0.448\n",
+            "\n",
+            "      Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size\n",
+            "\u001b[K      21/50      1.18G     0.8704      1.001       1.14         32        416: 100% ━━━━━━━━━━━━ 7/7 9.8it/s 0.7s\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 6.6it/s 0.2s\n",
+            "                   all         30         36      0.648      0.616      0.633      0.451\n",
+            "\u001b[34m\u001b[1mEarlyStopping: \u001b[0mTraining stopped early as no improvement observed in last 20 epochs. Best results observed at epoch 1, best model saved as best.pt.\n",
+            "To update EarlyStopping(patience=20) pass a new patience value, i.e. `patience=300` or use `patience=0` to disable EarlyStopping.\n",
+            "\n",
+            "21 epochs completed in 0.011 hours.\n",
+            "Optimizer stripped from /content/runs/detect/runs/yolov8n_vehicle/weights/last.pt, 6.5MB\n",
+            "Optimizer stripped from /content/runs/detect/runs/yolov8n_vehicle/weights/best.pt, 6.5MB\n",
+            "\n",
+            "Validating /content/runs/detect/runs/yolov8n_vehicle/weights/best.pt...\n",
+            "Ultralytics 8.4.215 🚀 Python-3.13.16 torch-2.14.1+cu130 CUDA:0 (Tesla T4, 14913MiB)\n",
+            "Model summary (fused): 73 layers, 3,133,193 parameters, 0 gradients, 8.6 GFLOPs\n",
+            "\u001b[K                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 1/1 5.1it/s 0.2s\n",
+            "                   all         30         36      0.745      0.839      0.866      0.713\n",
+            "Speed: 0.1ms preprocess, 1.0ms inference, 0.0ms loss, 1.0ms postprocess per image\n",
+            "Results saved to \u001b[1m/content/runs/detect/runs/yolov8n_vehicle\u001b[0m\n"
+          ]
+        },
+        {
+          "output_type": "error",
+          "ename": "FileNotFoundError",
+          "evalue": "[Errno 2] No such file or directory: 'runs/yolov8n_vehicle/weights/best.pt'",
+          "traceback": [
+            "\u001b[0;31m---------------------------------------------------------------------------\u001b[0m",
+            "\u001b[0;31mFileNotFoundError\u001b[0m                         Traceback (most recent call last)",
+            "\u001b[0;32m/tmp/ipykernel_454/3243080306.py\u001b[0m in \u001b[0;36m<cell line: 0>\u001b[0;34m()\u001b[0m\n\u001b[1;32m      5\u001b[0m yolo.train(data=f\"{YOLO_DIR}/data.yaml\", epochs=YOLO_EPOCHS, imgsz=416, batch=16, seed=SEED,\n\u001b[1;32m      6\u001b[0m            project=\"runs\", name=\"yolov8n_vehicle\", exist_ok=True, patience=20, verbose=False)\n\u001b[0;32m----> 7\u001b[0;31m \u001b[0mbest\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mYOLO\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\"runs/yolov8n_vehicle/weights/best.pt\"\u001b[0m\u001b[0;34m)\u001b[0m   \u001b[0;31m# best epoch by validation mAP\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/models/yolo/model.py\u001b[0m in \u001b[0;36m__init__\u001b[0;34m(self, model, task, verbose)\u001b[0m\n\u001b[1;32m     83\u001b[0m         \u001b[0;32melse\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m     84\u001b[0m             \u001b[0;31m# Continue with default YOLO initialization\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m---> 85\u001b[0;31m             \u001b[0msuper\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m__init__\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mtask\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mtask\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mverbose\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mverbose\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m     86\u001b[0m             \u001b[0mhead\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0;34m-\u001b[0m\u001b[0;36m1\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m_get_name\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;32mif\u001b[0m \u001b[0mhasattr\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m\"model\"\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;32melse\u001b[0m \u001b[0;34m\"\"\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m     87\u001b[0m             \u001b[0;32mif\u001b[0m \u001b[0;32mnot\u001b[0m \u001b[0mhead\u001b[0m \u001b[0;32mand\u001b[0m \u001b[0misinstance\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m(\u001b[0m\u001b[0mstr\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mPath\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m:\u001b[0m  \u001b[0;31m# an exported model keeps its head name in metadata\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/engine/model.py\u001b[0m in \u001b[0;36m__init__\u001b[0;34m(self, model, task, verbose)\u001b[0m\n\u001b[1;32m    138\u001b[0m             \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m_new\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mtask\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mtask\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mverbose\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mverbose\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    139\u001b[0m         \u001b[0;32melse\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 140\u001b[0;31m             \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m_load\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mtask\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mtask\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    141\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    142\u001b[0m         \u001b[0;31m# Delete super().training for accessing self.model.training\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/engine/model.py\u001b[0m in \u001b[0;36m_load\u001b[0;34m(self, weights, task)\u001b[0m\n\u001b[1;32m    253\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    254\u001b[0m         \u001b[0;32mif\u001b[0m \u001b[0mstr\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mweights\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mrpartition\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\".\"\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0;34m-\u001b[0m\u001b[0;36m1\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mlower\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;34m==\u001b[0m \u001b[0;34m\"pt\"\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 255\u001b[0;31m             \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mckpt\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mload_checkpoint\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mweights\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    256\u001b[0m             \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mtask\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mtask\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    257\u001b[0m             \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0moverrides\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0margs\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m_reset_ckpt_args\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmodel\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0margs\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/nn/tasks.py\u001b[0m in \u001b[0;36mload_checkpoint\u001b[0;34m(weight, device, inplace, fuse)\u001b[0m\n\u001b[1;32m   2010\u001b[0m     \u001b[0;32mif\u001b[0m \u001b[0mstr\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mweight\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mlower\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mstartswith\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mREMOTE_FILE_PREFIXES\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   2011\u001b[0m         \u001b[0mweight\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mcheck_file\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mweight\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mdownload_dir\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0mSETTINGS\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0;34m\"weights_dir\"\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 2012\u001b[0;31m     \u001b[0mckpt\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mweight\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mtorch_safe_load\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mweight\u001b[0m\u001b[0;34m)\u001b[0m  \u001b[0;31m# load ckpt\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m   2013\u001b[0m     \u001b[0margs\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0;34m{\u001b[0m\u001b[0;34m**\u001b[0m\u001b[0mDEFAULT_CFG_DICT\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m**\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mckpt\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mget\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\"train_args\"\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m{\u001b[0m\u001b[0;34m}\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m}\u001b[0m  \u001b[0;31m# combine model and default args, preferring model args\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   2014\u001b[0m     \u001b[0mcandidate\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mckpt\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mget\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\"ema\"\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;32mor\u001b[0m \u001b[0mckpt\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mget\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\"model\"\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/nn/tasks.py\u001b[0m in \u001b[0;36mtorch_safe_load\u001b[0;34m(weight, safe_only)\u001b[0m\n\u001b[1;32m   1920\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1921\u001b[0m     \u001b[0;32mtry\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 1922\u001b[0;31m         \u001b[0mckpt\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0m_load\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m   1923\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1924\u001b[0m     \u001b[0;32mexcept\u001b[0m \u001b[0;34m(\u001b[0m\u001b[0mRuntimeError\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mEOFError\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mpickle\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mUnpicklingError\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;32mas\u001b[0m \u001b[0me\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/nn/tasks.py\u001b[0m in \u001b[0;36m_load\u001b[0;34m()\u001b[0m\n\u001b[1;32m   1911\u001b[0m                 \u001b[0m_SafeLoad\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mregister\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mfile\u001b[0m\u001b[0;34m)\u001b[0m  \u001b[0;31m# weights_only load against the known-class allow-list\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1912\u001b[0m                 \u001b[0;32mreturn\u001b[0m \u001b[0mtorch_load\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mfile\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mmap_location\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0;34m\"cpu\"\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mweights_only\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0;32mTrue\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 1913\u001b[0;31m             \u001b[0;32mreturn\u001b[0m \u001b[0mtorch_load\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mfile\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mmap_location\u001b[0m\u001b[0;34m=\u001b[0m\u001b[0;34m\"cpu\"\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m   1914\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1915\u001b[0m     \u001b[0;31m# weights_only=True raises on a TorchScript archive; the default path returns a ScriptModule instead.\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/ultralytics/utils/patches.py\u001b[0m in \u001b[0;36mtorch_load\u001b[0;34m(*args, **kwargs)\u001b[0m\n\u001b[1;32m    250\u001b[0m         \u001b[0mkwargs\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mpop\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\"weights_only\"\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;32mNone\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    251\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 252\u001b[0;31m     \u001b[0;32mreturn\u001b[0m \u001b[0mtorch\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mload\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m*\u001b[0m\u001b[0margs\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m**\u001b[0m\u001b[0mkwargs\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    253\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    254\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/torch/serialization.py\u001b[0m in \u001b[0;36mload\u001b[0;34m(f, map_location, pickle_module, weights_only, mmap, **pickle_load_args)\u001b[0m\n\u001b[1;32m   1563\u001b[0m                 ) from e\n\u001b[1;32m   1564\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 1565\u001b[0;31m     \u001b[0;32mwith\u001b[0m \u001b[0m_open_file_like\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mf\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m\"rb\"\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;32mas\u001b[0m \u001b[0mopened_file\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m   1566\u001b[0m         \u001b[0;32mif\u001b[0m \u001b[0m_is_zipfile\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mopened_file\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1567\u001b[0m             \u001b[0;31m# The zipfile reader is going to advance the current file position.\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/torch/serialization.py\u001b[0m in \u001b[0;36m_open_file_like\u001b[0;34m(name_or_buffer, mode)\u001b[0m\n\u001b[1;32m    793\u001b[0m \u001b[0;32mdef\u001b[0m \u001b[0m_open_file_like\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mname_or_buffer\u001b[0m\u001b[0;34m:\u001b[0m \u001b[0mFileLike\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mmode\u001b[0m\u001b[0;34m:\u001b[0m \u001b[0mstr\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;34m->\u001b[0m \u001b[0m_opener\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0mIO\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0mbytes\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    794\u001b[0m     \u001b[0;32mif\u001b[0m \u001b[0m_is_path\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mname_or_buffer\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 795\u001b[0;31m         \u001b[0;32mreturn\u001b[0m \u001b[0m_open_file\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mname_or_buffer\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mmode\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    796\u001b[0m     \u001b[0;32melse\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    797\u001b[0m         \u001b[0;32mif\u001b[0m \u001b[0;34m\"w\"\u001b[0m \u001b[0;32min\u001b[0m \u001b[0mmode\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;32m/usr/local/lib/python3.13/dist-packages/torch/serialization.py\u001b[0m in \u001b[0;36m__init__\u001b[0;34m(self, name, mode)\u001b[0m\n\u001b[1;32m    774\u001b[0m \u001b[0;32mclass\u001b[0m \u001b[0m_open_file\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0m_opener\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0mIO\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0mbytes\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    775\u001b[0m     \u001b[0;32mdef\u001b[0m \u001b[0m__init__\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mself\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mname\u001b[0m\u001b[0;34m:\u001b[0m \u001b[0mstr\u001b[0m \u001b[0;34m|\u001b[0m \u001b[0mos\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mPathLike\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0mstr\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mmode\u001b[0m\u001b[0;34m:\u001b[0m \u001b[0mstr\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;34m->\u001b[0m \u001b[0;32mNone\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 776\u001b[0;31m         \u001b[0msuper\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m__init__\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mopen\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mname\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mmode\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m)\u001b[0m  \u001b[0;31m# noqa: SIM115\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    777\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    778\u001b[0m     \u001b[0;32mdef\u001b[0m \u001b[0m__exit__\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mself\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m*\u001b[0m\u001b[0margs\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
+            "\u001b[0;31mFileNotFoundError\u001b[0m: [Errno 2] No such file or directory: 'runs/yolov8n_vehicle/weights/best.pt'"
+          ]
+        }
+      ],
+      "source": [
+        "from ultralytics import YOLO\n",
+        "\n",
+        "YOLO_EPOCHS = 50\n",
+        "yolo = YOLO(\"yolov8n.pt\")                       # COCO-pretrained weights\n",
+        "yolo.train(data=f\"{YOLO_DIR}/data.yaml\", epochs=YOLO_EPOCHS, imgsz=416, batch=16, seed=SEED,\n",
+        "           project=\"runs\", name=\"yolov8n_vehicle\", exist_ok=True, patience=20, verbose=False)\n",
+        "best = YOLO(\"runs/yolov8n_vehicle/weights/best.pt\")   # best epoch by validation mAP"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "dfb73065",
+      "metadata": {
+        "id": "dfb73065"
+      },
+      "outputs": [],
+      "source": [
+        "def yolo_dets(model, items):\n",
+        "    out = []\n",
+        "    for it in items:\n",
+        "        r = model.predict(it[0], imgsz=416, conf=0.01, iou=0.5, verbose=False)[0]\n",
+        "        out.append((r.boxes.xyxyn.cpu().numpy(), r.boxes.conf.cpu().numpy(), r.boxes.cls.cpu().numpy().astype(int)))\n",
+        "    return out\n",
+        "\n",
+        "yolo_res = {}\n",
+        "for s in (\"valid\", \"test\"):\n",
+        "    d = yolo_dets(best, splits[s]); yolo_res[s] = compute_metrics(d, splits[s]); yolo_res[s][\"dets\"] = d\n",
+        "    v = best.val(data=f\"{YOLO_DIR}/data.yaml\", split=s, imgsz=416, verbose=False)\n",
+        "    print(f\"YOLOv8n {s}: ultralytics mAP50 = {v.box.map50:.3f}, mAP50-95 = {v.box.map:.3f} | VOC mAP@0.5 (same code as all other models) = {yolo_res[s]['voc_mAP']:.3f}\")\n",
+        "show_predictions(\"YOLOv8n fine-tuned - test images\", splits[\"test\"], yolo_res[\"test\"][\"dets\"])"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "6edc49fd",
+      "metadata": {
+        "id": "6edc49fd"
+      },
+      "source": [
+        "# Part 2 - Pre-trained SSD (SSDLite320 MobileNetV3) fine-tuned on my data\n",
+        "The COCO-pretrained detector is loaded and only the classification head is replaced (3 classes + background)."
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "b6e17fff",
+      "metadata": {
+        "id": "b6e17fff"
+      },
+      "outputs": [],
+      "source": [
+        "from torchvision.models.detection import ssdlite320_mobilenet_v3_large, SSDLite320_MobileNet_V3_Large_Weights\n",
+        "from torchvision.models.detection.ssdlite import SSDLiteClassificationHead\n",
+        "from torchvision.models.detection import _utils as det_utils\n",
+        "import functools\n",
+        "\n",
+        "def build_ssd(pretrained=True):\n",
+        "    w = SSDLite320_MobileNet_V3_Large_Weights.COCO_V1 if pretrained else None\n",
+        "    model = ssdlite320_mobilenet_v3_large(weights=w, weights_backbone=None)\n",
+        "    in_channels = det_utils.retrieve_out_channels(model.backbone, (320, 320))\n",
+        "    num_anchors = model.anchor_generator.num_anchors_per_location()\n",
+        "    norm_layer = functools.partial(nn.BatchNorm2d, eps=0.001, momentum=0.03)\n",
+        "    model.head.classification_head = SSDLiteClassificationHead(in_channels, num_anchors, len(NAMES) + 1, norm_layer)   # +1 = background\n",
+        "    return model\n",
+        "\n",
+        "def load_item(it, train):\n",
+        "    img = cv2.cvtColor(cv2.imread(it[0]), cv2.COLOR_BGR2RGB); H, W = img.shape[:2]\n",
+        "    boxes = it[1].copy() * np.array([W, H, W, H], \"float32\"); labels = it[2] + 1          # 0 is background in torchvision\n",
+        "    if train and random.random() < 0.5:\n",
+        "        img = img[:, ::-1].copy(); boxes[:, [0, 2]] = W - boxes[:, [2, 0]]\n",
+        "    t = torch.from_numpy(img).permute(2, 0, 1).float() / 255.0\n",
+        "    return t, {\"boxes\": torch.from_numpy(boxes).float().reshape(-1, 4), \"labels\": torch.from_numpy(labels).long()}\n",
+        "\n",
+        "def train_ssd(model, epochs=40, lr=0.01, batch=8):\n",
+        "    model.to(DEVICE).train()\n",
+        "    params = [p for p in model.parameters() if p.requires_grad]\n",
+        "    opt = torch.optim.SGD(params, lr=lr, momentum=0.9, weight_decay=5e-4)\n",
+        "    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)\n",
+        "    items = [it for it in splits[\"train\"] if len(it[2])]; hist = []\n",
+        "    for ep in range(epochs):\n",
+        "        random.shuffle(items); losses = []; t0 = time.time()\n",
+        "        for k in range(0, len(items), batch):\n",
+        "            data = [load_item(it, True) for it in items[k:k + batch]]\n",
+        "            imgs = [d[0].to(DEVICE) for d in data]; tg = [{k_: v.to(DEVICE) for k_, v in d[1].items()} for d in data]\n",
+        "            loss = sum(model(imgs, tg).values())\n",
+        "            opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(params, 10.0); opt.step(); losses.append(loss.item())\n",
+        "        sched.step(); hist.append(float(np.mean(losses)))\n",
+        "        if ep % 5 == 0 or ep == epochs - 1: print(f\"  epoch {ep+1:3d}/{epochs}  loss {hist[-1]:.3f}  ({time.time()-t0:.0f}s/epoch)\")\n",
+        "    return hist\n",
+        "\n",
+        "@torch.no_grad()\n",
+        "def ssd_dets(model, items):\n",
+        "    model.to(DEVICE).eval(); out = []\n",
+        "    for it in items:\n",
+        "        img, _ = load_item(it, False); H, W = img.shape[1:]\n",
+        "        o = model([img.to(DEVICE)])[0]\n",
+        "        b = (o[\"boxes\"].cpu().numpy() / np.array([W, H, W, H], \"float32\")).clip(0, 1)\n",
+        "        out.append((b, o[\"scores\"].cpu().numpy(), o[\"labels\"].cpu().numpy() - 1))\n",
+        "    return out\n",
+        "\n",
+        "SSD_EPOCHS = 40\n",
+        "ssd = build_ssd(pretrained=True)\n",
+        "ssd_hist = train_ssd(ssd, SSD_EPOCHS)\n",
+        "ssd_res = {}\n",
+        "for s in (\"valid\", \"test\"):\n",
+        "    d = ssd_dets(ssd, splits[s]); ssd_res[s] = compute_metrics(d, splits[s]); ssd_res[s][\"dets\"] = d\n",
+        "plt.figure(figsize=(6, 4)); plt.plot(ssd_hist); plt.xlabel(\"epoch\"); plt.ylabel(\"training loss\"); plt.title(\"SSDLite training loss\"); plt.grid(alpha=.3); plt.show()\n",
+        "show_predictions(\"SSDLite320 fine-tuned - test images\", splits[\"test\"], ssd_res[\"test\"][\"dets\"])"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "a2a63ff8",
+      "metadata": {
+        "id": "a2a63ff8"
+      },
+      "source": [
+        "## Summary - pre-trained YOLO vs pre-trained SSD (VOC mAP@0.5, same evaluation code for both)"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "7a30a8c8",
+      "metadata": {
+        "id": "7a30a8c8"
+      },
+      "outputs": [],
+      "source": [
+        "print(f\"{'model':32s} {'split':5s} {'mAP@0.5':>8s} {'AP bus':>7s} {'AP car':>7s} {'AP truck':>9s} {'precision':>10s} {'recall':>7s}\")\n",
+        "for name, r in ((\"YOLOv8n (pre-trained)\", yolo_res), (\"SSDLite320 (pre-trained)\", ssd_res)):\n",
+        "    for s in (\"valid\", \"test\"):\n",
+        "        m = r[s]; a = m[\"voc_APs\"]\n",
+        "        print(f\"{name:32s} {s:5s} {m['voc_mAP']:8.3f} {a[0]:7.2f} {a[1]:7.2f} {a[2]:9.2f} {m['precision']:10.3f} {m['recall']:7.3f}\")\n",
+        "plt.figure(figsize=(5, 4)); plt.bar([\"YOLOv8n\", \"SSDLite320\"], [yolo_res[\"test\"][\"voc_mAP\"], ssd_res[\"test\"][\"voc_mAP\"]], color=[\"#4c72b0\", \"#c44e52\"])\n",
+        "plt.ylabel(\"test mAP@0.5\"); plt.ylim(0, 1); plt.title(\"Pre-trained models fine-tuned on my data\"); plt.show()"
+      ]
+    }
+  ],
+  "metadata": {
+    "kernelspec": {
+      "display_name": "Python 3",
+      "name": "python3"
+    },
+    "colab": {
+      "provenance": [],
+      "gpuType": "T4",
+      "include_colab_link": true
+    },
+    "accelerator": "GPU"
+  },
+  "nbformat": 4,
+  "nbformat_minor": 5
+}
